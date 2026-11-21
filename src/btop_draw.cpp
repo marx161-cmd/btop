@@ -1126,10 +1126,14 @@ namespace Gpu {
 			if (gpu.supported_functions.encoder_utilization)
 				enc_meter = Draw::Meter{b_width/2 - 10, "cpu"};
 			//? Media engines: one engine = full row like PWR, two = halves like ENC/DEC
+			//? Row content width is b_width - 2; each part = label + ' ' + meter + value ("nnnn%", 5-6 cols)
 			media_meters.clear();
-			const auto n_media = gpu.media_engines.size();
-			for (const auto& [label, value] : gpu.media_engines) {
-				const int w = (n_media == 1 ? b_width - 12 : b_width/2 - 7 - (int)label.size());
+			const int content_w = b_width - 2;
+			const size_t n_media = std::min<size_t>(gpu.media_engines.size(), 2);
+			for (size_t m = 0; m < n_media; ++m) {
+				const int label_w = (int)gpu.media_engines[m].first.size() + 1;
+				const int left_half = (content_w - 1) / 2, right_half = content_w - 1 - left_half; //? 1 col for the divider
+				const int w = (n_media == 1 ? content_w - label_w - 6 : (m == 0 ? left_half : right_half) - label_w - 5);
 				media_meters.emplace_back(w, "cpu");
 			}
 		}
@@ -1183,7 +1187,7 @@ namespace Gpu {
 			rows_used++;
 		}
 		//? homelab: media-engine meters (AMD VCN/JPEG, Intel VID/VE); at most two fit one row
-		else if (not gpu.media_engines.empty() and media_meters.size() == gpu.media_engines.size()) {
+		else if (not gpu.media_engines.empty() and media_meters.size() == std::min<size_t>(gpu.media_engines.size(), 2)) {
 			out += Mv::to(b_y + rows_used, b_x + 1);
 			const size_t n_media = std::min<size_t>(gpu.media_engines.size(), 2);
 			for (size_t m = 0; m < n_media; ++m) {
