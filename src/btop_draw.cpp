@@ -563,6 +563,7 @@ namespace Cpu {
 	vector<Draw::Graph> temp_graphs;
 	vector<Draw::Graph> gpu_temp_graphs;
 	vector<Draw::Graph> gpu_mem_graphs;
+	vector<size_t> gpu_media_shown; //? homelab: how many media readings fit on each cpu-box GPU line
 
     string draw(
 		const cpu_info& cpu,
@@ -701,6 +702,7 @@ namespace Cpu {
 				gpu_temp_graphs.resize(gpus.size());
 				gpu_mem_graphs.resize(gpus.size());
 				gpu_meters.resize(gpus.size());
+				gpu_media_shown.assign(gpus.size(), 0);
 
 				// Shrink gpu graph width in small boxes to prevent line width extending past box border
 				auto gpu_graph_width = b_width < 42 ? 4 : 5;
@@ -723,6 +725,13 @@ namespace Cpu {
 					width_left -= (gpu.supported_functions.mem_used ? 5 : 0);
 					width_left -= (gpu.supported_functions.mem_total ? 6 : 0);
 					width_left -= (gpu.supported_functions.pwr_usage ? 6 : 0);
+					//? homelab: " VCN 58%" per media engine, only while the GPU meter keeps >= 5 cells
+					for (const auto& [label, value] : gpu.media_engines) {
+						const int cost = (int)label.size() + 6;
+						if (width_left - cost < 5) break;
+						width_left -= cost;
+						gpu_media_shown[i]++;
+					}
 					if (gpu.supported_functions.gpu_utilization) {
 						gpu_meters[i] = Draw::Meter{width_left, "cpu" };
 					}
@@ -1014,6 +1023,15 @@ namespace Cpu {
 					out += ' ' + Theme::g("cached").at(clamp(safeVal(gpus[i].gpu_percent, "gpu-pwr-totals"s).back(), 0ll, 100ll))
 						+ fmt::format("{:>4.{}f}", gpus[i].pwr_usage / 1000.0, gpus[i].pwr_usage < 10'000 ? 2 : gpus[i].pwr_usage < 100'000 ? 1 : 0) + Theme::c("main_fg") + 'W';
 				}
+				//? homelab: compact media-engine readings
+				if (b_columns > 1 and i < gpu_media_shown.size()) {
+					for (size_t m = 0; m < gpu_media_shown[i] and m < gpus[i].media_engines.size(); ++m) {
+						const auto& [label, value] = gpus[i].media_engines[m];
+						const long long v = clamp(value, 0ll, 100ll);
+						out += ' ' + Theme::c("main_fg") + label + ' ' + Theme::g("cpu").at(v)
+							+ (value < 0 ? string(3, ' ') : rjust(to_string(v), 3)) + Theme::c("main_fg") + (value < 0 ? ' ' : '%');
+					}
+				}
 
 				if (cy > b_height - 1) break;
 			}
@@ -1045,6 +1063,7 @@ namespace Gpu {
 	vector<Draw::Meter> gpu_meter_vec = {};
 	vector<Draw::Meter> pwr_meter_vec = {};
 	vector<Draw::Meter> enc_meter_vec = {};
+	vector<vector<Draw::Meter>> media_meter_vec = {}; //? homelab: one meter per media engine
 	vector<string> box = {};
 
     string draw(const gpu_info& gpu, unsigned long index, bool force_redraw, bool data_same) {
@@ -1063,6 +1082,7 @@ namespace Gpu {
 		auto& gpu_meter = gpu_meter_vec[index];
 		auto& pwr_meter = pwr_meter_vec[index];
 		auto& enc_meter = enc_meter_vec[index];
+		auto& media_meters = media_meter_vec[index];
 
 		if (force_redraw) redraw[index] = true;
         bool show_temps = gpu.supported_functions.temp_info and (Config::getB("check_temp"));
@@ -1105,6 +1125,13 @@ namespace Gpu {
 				mem_used_graph = Draw::Graph{b_width/2 - 2, 2 + 2*(gpu.supported_functions.mem_utilization), "used", safeVal(gpu.gpu_percent, "gpu-vram-totals"s), graph_symbol};
 			if (gpu.supported_functions.encoder_utilization)
 				enc_meter = Draw::Meter{b_width/2 - 10, "cpu"};
+			//? Media engines: one engine = full row like PWR, two = halves like ENC/DEC
+			media_meters.clear();
+			const auto n_media = gpu.media_engines.size();
+			for (const auto& [label, value] : gpu.media_engines) {
+				const int w = (n_media == 1 ? b_width - 12 : b_width/2 - 7 - (int)label.size());
+				media_meters.emplace_back(w, "cpu");
+			}
 		}
 
 
@@ -1153,6 +1180,20 @@ namespace Gpu {
 				+ Theme::g("cpu").at(clamp(gpu.encoder_utilization, 0ll, 100ll)) + rjust(to_string(gpu.encoder_utilization), 4) + Theme::c("main_fg") + '%'
 				+ Theme::c("div_line") + Symbols::v_line + Theme::c("main_fg") + Fx::b + "DEC " + enc_meter(gpu.decoder_utilization)
 				+ Theme::g("cpu").at(clamp(gpu.decoder_utilization, 0ll, 100ll)) + rjust(to_string(gpu.decoder_utilization), 4) + Theme::c("main_fg") + '%';
+			rows_used++;
+		}
+		//? homelab: media-engine meters (AMD VCN/JPEG, Intel VID/VE); at most two fit one row
+		else if (not gpu.media_engines.empty() and media_meters.size() == gpu.media_engines.size()) {
+			out += Mv::to(b_y + rows_used, b_x + 1);
+			const size_t n_media = std::min<size_t>(gpu.media_engines.size(), 2);
+			for (size_t m = 0; m < n_media; ++m) {
+				const auto& [label, value] = gpu.media_engines[m];
+				if (m > 0) out += Theme::c("div_line") + Symbols::v_line;
+				const long long v = clamp(value, 0ll, 100ll);
+				out += Theme::c("main_fg") + Fx::b + label + ' ' + media_meters[m](value < 0 ? 0 : (int)v)
+					+ Theme::g("cpu").at(v) + (value < 0 ? string(n_media == 1 ? 5 : 4, ' ') : rjust(to_string(v), n_media == 1 ? 5 : 4))
+					+ Theme::c("main_fg") + (value < 0 ? ' ' : '%');
+			}
 			rows_used++;
 		}
 
@@ -2390,6 +2431,7 @@ namespace Draw {
 			gpu_meter_vec.resize(shown);
 			pwr_meter_vec.resize(shown);
 			enc_meter_vec.resize(shown);
+			media_meter_vec.resize(shown);
 			redraw.resize(shown);
 			total_height = 0;
 			for (auto i = 0; i < shown; ++i) {

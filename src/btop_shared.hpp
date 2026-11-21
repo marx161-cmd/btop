@@ -175,6 +175,11 @@ namespace Gpu {
 		long long encoder_utilization = 0;
 		long long decoder_utilization = 0;
 
+		//? homelab: media-engine load as (label, percent); percent -1 = no reading this cycle.
+		//? AMD: "VCN" (+ "JPEG" when the gpu_metrics layout has it), Intel: "VID" (vcs), "VE" (vecs).
+		//? Empty = the GPU exposes none, nothing is drawn.
+		vector<std::pair<string, long long>> media_engines;
+
 		gpu_info_supported supported_functions;
 
 		// vector<proc_info> graphics_processes = {}; // TODO

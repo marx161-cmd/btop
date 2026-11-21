@@ -70,6 +70,8 @@ extern "C" {
 	#include "intel_gpu_top/intel_gpu_top.h"
 }
 	#undef class
+	#include "intel_media.hpp" //? after the #undef: the struct member is already named class_
+	#include "amdgpu_media.hpp"
 
 	#if defined(__clang__)
 		#pragma clang diagnostic pop
@@ -269,6 +271,7 @@ namespace Gpu {
 		rsmi_status_t (*rsmi_dev_memory_total_get)(uint32_t, rsmi_memory_type_t, uint64_t*);
 		rsmi_status_t (*rsmi_dev_memory_usage_get)(uint32_t, rsmi_memory_type_t, uint64_t*);
 		rsmi_status_t (*rsmi_dev_pci_throughput_get)(uint32_t, uint64_t*, uint64_t*, uint64_t*);
+		rsmi_status_t (*rsmi_dev_pci_id_get)(uint32_t, uint64_t*) = nullptr; //? optional, for the media-engine sysfs path
 
 		uint32_t version_major = 0;
 
@@ -280,6 +283,7 @@ namespace Gpu {
 		bool shutdown();
 		template <bool is_init> bool collect(gpu_info* gpus_slice);
 		uint32_t device_count = 0;
+		vector<AmdMedia::Source> media_src; //? per device, gpu_metrics of the matching PCI device
 	}
 
 
@@ -308,6 +312,7 @@ namespace Gpu {
 			bool has_freq;
 			bool has_busy;
 			bool has_vram;
+			AmdMedia::Source media;
 		};
 
 		bool initialized = false;
@@ -417,7 +422,7 @@ namespace Shared {
 			for (size_t i = 0; i < gpu_b_height_offsets.size(); ++i)
 				gpu_b_height_offsets[i] = gpus[i].supported_functions.gpu_utilization
 					   + gpus[i].supported_functions.pwr_usage
-					   + (gpus[i].supported_functions.encoder_utilization or gpus[i].supported_functions.decoder_utilization)
+					   + (gpus[i].supported_functions.encoder_utilization or gpus[i].supported_functions.decoder_utilization or not gpus[i].media_engines.empty())
 					   + (gpus[i].supported_functions.mem_total or gpus[i].supported_functions.mem_used)
 						* (1 + 2*(gpus[i].supported_functions.mem_total and gpus[i].supported_functions.mem_used) + 2*gpus[i].supported_functions.mem_utilization);
 		}
@@ -1249,6 +1254,19 @@ namespace Cpu {
 
 #ifdef GPU_SUPPORT
 namespace Gpu {
+	//? homelab: AMD media-engine readings (VCN / JPEG) shared by the Rsmi and Asysfs backends
+	static void amd_media_init(gpu_info& gpu, const AmdMedia::Source& src) {
+		gpu.media_engines.clear();
+		if (src.has_vcn) gpu.media_engines.push_back({"VCN", -1});
+		if (src.has_jpeg) gpu.media_engines.push_back({"JPEG", -1});
+	}
+	static void amd_media_update(gpu_info& gpu, const AmdMedia::Source& src) {
+		if (gpu.media_engines.empty()) return;
+		const auto r = AmdMedia::read(src);
+		for (auto& [label, value] : gpu.media_engines)
+			value = (label == "VCN" ? r.vcn : r.jpeg);
+	}
+
     //? NVIDIA
     namespace Nvml {
 		bool init() {
@@ -1610,6 +1628,8 @@ namespace Gpu {
 		    LOAD_SYM(rsmi_dev_memory_total_get);
 		    LOAD_SYM(rsmi_dev_memory_usage_get);
 		    LOAD_SYM(rsmi_dev_pci_throughput_get);
+			rsmi_dev_pci_id_get = (decltype(rsmi_dev_pci_id_get))dlsym(rsmi_dl_handle, "rsmi_dev_pci_id_get");
+			(void)dlerror();
 
             #undef LOAD_SYM
         #endif
@@ -1670,6 +1690,22 @@ namespace Gpu {
 				gpu_names.resize(gpus.size() + device_count);
 
 				initialized = true;
+
+				//? Media engines: map each ROCm SMI index to its PCI device's sysfs dir
+				media_src.assign(device_count, {});
+				for (uint32_t i = 0; i < device_count; ++i) {
+					uint64_t bdfid = 0;
+				#if !defined(RSMI_STATIC)
+					if (rsmi_dev_pci_id_get == nullptr or rsmi_dev_pci_id_get(i, &bdfid) != RSMI_STATUS_SUCCESS) continue;
+				#else
+					if (::rsmi_dev_pci_id_get(i, &bdfid) != RSMI_STATUS_SUCCESS) continue;
+				#endif
+					//? BDFID = domain << 32 | (partition << 28) | bus << 8 | device << 3 | function
+					const string dir = fmt::format("/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}",
+						(unsigned)(bdfid >> 32), (unsigned)((bdfid >> 8) & 0xff), (unsigned)((bdfid >> 3) & 0x1f), (unsigned)(bdfid & 0x7));
+					media_src[i] = AmdMedia::probe(dir);
+					Logger::debug("ROCm SMI: GPU {} -> {} (VCN {}, JPEG {})", i, dir, media_src[i].has_vcn, media_src[i].has_jpeg);
+				}
 
 				//? Check supported functions & get maximums
 				Rsmi::collect<1>(gpus.data() + Nvml::device_count);
@@ -1901,6 +1937,12 @@ namespace Gpu {
 					gpus_slice[i].pcie_tx = -1;
 					gpus_slice[i].pcie_rx = -1;
 				}
+
+				//? Media engines (VCN / JPEG) from gpu_metrics
+				if (i < media_src.size()) {
+					if constexpr(is_init) amd_media_init(gpus_slice[i], media_src[i]);
+					amd_media_update(gpus_slice[i], media_src[i]);
+				}
     		}
 
 			return true;
@@ -1997,6 +2039,12 @@ namespace Gpu {
 				};
 
 				gpus_slice->pwr_max_usage = 10'000; //? 10W
+
+				//? Media engines: video (vcs = QuickSync decode/encode) and video-enhance (vecs)
+				gpus_slice->media_engines.clear();
+				const auto present = IntelMedia::classes(engines);
+				if (present[IntelMedia::VIDEO]) gpus_slice->media_engines.push_back({"VID", -1});
+				if (present[IntelMedia::VIDEO_ENHANCE]) gpus_slice->media_engines.push_back({"VE", -1});
 			}
 
 			pmu_sample(engines);
@@ -2011,6 +2059,14 @@ namespace Gpu {
 				}
 			}
 			gpus_slice->gpu_percent.at("gpu-totals").push_back((long long)round(max_util));
+
+			if (not gpus_slice->media_engines.empty()) {
+				const auto busy = IntelMedia::busy(engines, t);
+				for (auto& [label, value] : gpus_slice->media_engines) {
+					const double b = busy[label == "VID" ? IntelMedia::VIDEO : IntelMedia::VIDEO_ENHANCE];
+					value = b < 0 ? -1 : std::clamp((long long)round(b), 0ll, 100ll);
+				}
+			}
 
 			double pwr = pmu_calc(&engines->r_gpu.val, 1, t, engines->r_gpu.scale); // in Watts
 			gpus_slice->pwr_usage = (long long)round(pwr * 1000);
@@ -2095,6 +2151,7 @@ namespace Gpu {
 				}
 				d.hwmon = find_hwmon(device_link);
 
+				d.media = AmdMedia::probe(device_link.string());
 				d.has_busy = std::filesystem::exists(device_link / "gpu_busy_percent");
 				d.has_vram = std::filesystem::exists(device_link / "mem_info_vram_total");
 
@@ -2111,7 +2168,7 @@ namespace Gpu {
 				//? Skip cards with no readable signals — virtual GPUs, fresh-bound devices,
 				//? or driver states where nothing useful is exposed yet. Otherwise btop would
 				//? render an empty GPU entry every tick.
-				if (not (d.has_busy or d.has_vram or d.has_temp or d.has_freq or not d.power.empty())) {
+				if (not (d.has_busy or d.has_vram or d.has_temp or d.has_freq or not d.power.empty() or d.media.has_vcn)) {
 					Logger::debug("amdgpu sysfs: skipping {} — no readable metrics", device_link.string());
 					continue;
 				}
@@ -2170,7 +2227,9 @@ namespace Gpu {
 					};
 					//? Start at zero and let the observed peak set the scale, like Intel does (line 1958-ish).
 					gpu.pwr_max_usage = 0;
+					amd_media_init(gpu, d.media);
 				}
+				amd_media_update(gpu, d.media);
 
 				if (d.has_busy) {
 					gpu.gpu_percent.at("gpu-totals").push_back(
