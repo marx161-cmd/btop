@@ -725,10 +725,10 @@ namespace Cpu {
 					width_left -= (gpu.supported_functions.mem_used ? 5 : 0);
 					width_left -= (gpu.supported_functions.mem_total ? 6 : 0);
 					width_left -= (gpu.supported_functions.pwr_usage ? 6 : 0);
-					//? homelab: " VCN 58%" per media engine, only while the GPU meter keeps >= 5 cells
+					//? homelab: " VCN 58%" per media engine, while the GPU meter keeps at least 1 cell
 					for (const auto& [label, value] : gpu.media_engines) {
 						const int cost = (int)label.size() + 6;
-						if (width_left - cost < 5) break;
+						if (width_left - cost < 1) break;
 						width_left -= cost;
 						gpu_media_shown[i]++;
 					}
